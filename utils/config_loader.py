@@ -48,6 +48,12 @@ def apply_config_to_cfg(yaml_config: dict, cfg: dict) -> dict:
     if not yaml_config:
         return cfg
 
+    # Giữ nguyên toàn bộ các section/flag cấu hình từ config.yaml
+    # (models, vlm_verify, pipeline, ground_detection, skip_*, water_detection, prevalidate, ...)
+    # để không bị mất khi đi qua apply_config_to_cfg().
+    for k, v in yaml_config.items():
+        cfg.setdefault(k, v)
+
     # ── Crawl defaults ──────────────────────────────────────────────
     crawl = yaml_config.get("crawl", {})
     if "query" not in cfg or cfg["query"] == DEFAULT_QUERY:

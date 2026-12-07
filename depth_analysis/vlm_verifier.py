@@ -127,21 +127,36 @@ class VLMVerifier:
                 return
             self._load()
 
+    def _resolve_hf_source(self) -> str:
+        """Nếu model_name là thư mục LoRA adapter (chỉ train text), lấy base VL model gốc."""
+        p = Path(self.model_name)
+        adapter_cfg = p / "adapter_config.json"
+        if adapter_cfg.exists():
+            try:
+                base_name = json.loads(adapter_cfg.read_text(encoding="utf-8")).get("base_model_name_or_path")
+                if base_name:
+                    log.info(f"  [VLMVerifier] Phát hiện LoRA dir → dùng base VL model: {base_name}")
+                    return str(base_name)
+            except Exception:
+                pass
+        return self.model_name
+
     def _load(self) -> None:
         import torch
         from transformers import AutoProcessor
 
         device = self._resolve_device(torch)
         dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-        log.info(f"  [VLMVerifier] Loading {self.model_name} → {device} ({dtype}) …")
+        src = self._resolve_hf_source()
+        log.info(f"  [VLMVerifier] Loading {src} → {device} ({dtype}) …")
 
         processor = AutoProcessor.from_pretrained(
-            self.model_name,
+            src,
             min_pixels=256 * 28 * 28,
             max_pixels=1280 * 28 * 28,
         )
 
-        model = self._load_architecture(torch, dtype)
+        model = self._load_architecture(torch, dtype, src)
         model.to(device)
         model.eval()
 
@@ -158,8 +173,8 @@ class VLMVerifier:
             return torch.device("cuda:0")
         return torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
 
-    def _load_architecture(self, torch, dtype):
-        name = self.model_name
+    def _load_architecture(self, torch, dtype, model_src: Optional[str] = None):
+        name = model_src or self._resolve_hf_source()
         # 1) Qwen2.5-VL / Qwen2-VL / AutoModelForImageTextToText
         for cls_path in (
             "Qwen2_5_VLForConditionalGeneration",
@@ -240,6 +255,68 @@ class VLMVerifier:
 
         return self._compare(claims, parsed)
 
+    def verify_with_external_llm(
+        self,
+        llm_enhancer: Any,
+        image_path: Any,
+        result: Any,
+        infer_lock: Any = None,
+    ) -> Dict[str, Any]:
+        """
+        Dùng lại chính mô hình Qwen2.5-VL đã nạp sẵn trong app.py (_llm) để xác minh ảnh
+        mà KHÔNG tốn thêm VRAM.
+        """
+        claims = self.build_claims(result)
+        base = {
+            "verdict": "skipped", "has_flood": None, "confidence": 0.0,
+            "water": None, "persons": [], "counts": {},
+            "corrected_water_cm": None, "applied_correction": False,
+            "notes": "", "raw": "",
+        }
+        if llm_enhancer is None or not getattr(llm_enhancer, "_is_vl", False):
+            base["notes"] = "External LLM không hỗ trợ Vision"
+            return base
+
+        img_file = self._pick_image(image_path, result)
+        if img_file is None:
+            base["notes"] = "Không tìm thấy file ảnh"
+            return base
+
+        prompt = self._build_prompt(claims)
+        messages = [{"role": "user", "content": prompt}]
+        try:
+            old_temp = getattr(llm_enhancer, "temperature", 0.3)
+            if infer_lock is not None:
+                with infer_lock:
+                    llm_enhancer.temperature = 0.0
+                    try:
+                        raw = llm_enhancer._infer(messages, max_new_tokens=256, image=img_file)
+                    finally:
+                        llm_enhancer.temperature = old_temp
+            else:
+                llm_enhancer.temperature = 0.0
+                try:
+                    raw = llm_enhancer._infer(messages, max_new_tokens=256, image=img_file)
+                finally:
+                    llm_enhancer.temperature = old_temp
+        except Exception as exc:
+            log.warning(f"  [VLMVerifier] External VL verify lỗi: {exc}")
+            base["verdict"] = "error"
+            base["notes"] = str(exc)[:200]
+            return base
+
+        parsed = self._parse_json(raw)
+        base["raw"] = (raw or "")[:500]
+        if parsed is None:
+            base["verdict"] = "error"
+            base["notes"] = "VLM trả về JSON không hợp lệ"
+            return base
+
+        verdict = self._compare(claims, parsed)
+        if verdict.get("verdict") == "disagree":
+            verdict = self.apply_corrections(result, verdict)
+        return verdict
+
     def build_claims(self, result: Any) -> Dict[str, Any]:
         """Trích xuất các tuyên bố cần xác minh từ result."""
         objects: List[dict] = _get(result, "detected_objects", []) or []
@@ -288,17 +365,19 @@ class VLMVerifier:
             "Bạn là chuyên gia kiểm định đo ngập lụt bằng thị giác máy tính.\n"
             "Hệ thống CV đã phân tích ảnh này và đưa ra các kết quả sau:\n"
             f"{json.dumps(claims_json, ensure_ascii=False)}\n\n"
-            "Nhiệm vụ: QUAN SÁT ẢNH và xác minh từng con số trên.\n"
-            "Gợi ý đối chiếu:\n"
-            "- Mực nước: so với mắt cá chân (~10cm), đầu gối (~50cm), đùi (~80cm), "
-            "thắt lưng (~100cm), ngực (~130cm); với xe máy nhìn bánh xe/báo số.\n"
-            "- Chiều cao người trưởng thành Việt Nam thường 155-175cm; "
-            "trẻ em thấp hơn rõ rệt. Nếu người đang ngồi/chụp xa, ghi chú uncertain.\n"
-            "- Đếm số người, ô tô, xe máy thực sự thấy được.\n\n"
+            "Nhiệm vụ: QUAN SÁT KỸ ẢNH GỐC và xác minh từng bước:\n"
+            "1. KIỂM TRA NGẬP THẬT HAY KHÔNG (QUAN TRỌNG NHẤT): Trong ảnh có thực sự có mặt nước ngập lụt trên đường/sân/nhà không?\n"
+            "   - Nếu mặt đường/sân KHÔ RÁO, chỉ hơi ẩm sau mưa, bóng râm, nền xi măng/nhựa xám hoặc không phải cảnh ngập lụt → BẮT BUỘC đặt \"has_flood\": false, \"vlm_water_height_cm\": 0, \"verdict\": \"disagree\".\n"
+            "2. NẾU CÓ NGẬP THẬT (\"has_flood\": true), đối chiếu mực nước với vật thể trong ảnh:\n"
+            "   - Vũng nước nông / mép dưới lốp xe: 5-12cm; mắt cá chân: 15-25cm; bắp chân: 25-35cm;\n"
+            "   - Đầu gối / ống xả xe máy: 40-55cm; đùi / yên xe máy: 65-80cm;\n"
+            "   - Thắt lưng / tay nắm cửa ô tô: 85-105cm; ngang ngực: 115-140cm.\n"
+            "3. Chiều cao người trưởng thành Việt Nam thường 155-175cm; đếm số người, ô tô, xe máy thấy được.\n\n"
             "Chỉ trả về DUY NHẤT một JSON hợp lệ, không giải thích thêm:\n"
-            '{"verdict":"agree|disagree|uncertain",'
+            '{"has_flood":true|false,'
+            '"verdict":"agree|disagree|uncertain",'
             '"confidence":<0.0-1.0>,'
-            '"vlm_water_height_cm":<số hoặc null>,'
+            '"vlm_water_height_cm":<số >=0 hoặc null>,'
             '"vlm_persons_height_cm":[<số...>],'
             '"counts":{"person":<n>,"car":<n>,"motorbike":<n>},'
             '"notes":"nhận xét ngắn <=30 từ"}'
@@ -390,12 +469,34 @@ class VLMVerifier:
         if verdict_raw not in ("agree", "disagree", "uncertain"):
             verdict_raw = "uncertain"
 
+        raw_has_flood = parsed.get("has_flood")
+        has_flood_vlm: Optional[bool] = None
+        if isinstance(raw_has_flood, bool):
+            has_flood_vlm = raw_has_flood
+        elif isinstance(raw_has_flood, str):
+            low_hf = raw_has_flood.strip().lower()
+            if low_hf in ("true", "yes", "1"):
+                has_flood_vlm = True
+            elif low_hf in ("false", "no", "0"):
+                has_flood_vlm = False
+
         # ── Water ──────────────────────────────────────────────────────────────
         claimed_w = self._to_float(claims["water_height_cm"])
         vlm_w     = self._to_float(parsed.get("vlm_water_height_cm"))
         if vlm_w is not None and not (0 <= vlm_w <= _WATER_CM_MAX):
             vlm_w = None                      # ngoài vùng hợp lý → bỏ qua
-        w_status, w_diff = self._status_for(claimed_w, vlm_w)
+
+        # Nếu VLM xác nhận ảnh CHƯA NGẬP (khô ráo) → ép vlm_w = 0.0
+        if has_flood_vlm is False:
+            vlm_w = 0.0
+        elif vlm_w is not None and vlm_w <= 0.5 and has_flood_vlm is None:
+            has_flood_vlm = False
+
+        if has_flood_vlm is False and claimed_w is not None and claimed_w >= 3.0:
+            w_status, w_diff = "mismatch", round(abs(claimed_w), 1)
+            verdict_raw = "disagree"
+        else:
+            w_status, w_diff = self._status_for(claimed_w, vlm_w)
         water = {
             "claimed_cm": claimed_w, "vlm_cm": vlm_w,
             "status": w_status, "diff_cm": w_diff,
@@ -443,6 +544,7 @@ class VLMVerifier:
 
         return {
             "verdict":    verdict,
+            "has_flood":  has_flood_vlm,
             "confidence": conf,
             "water":      water,
             "persons":    person_checks,
@@ -471,32 +573,53 @@ class VLMVerifier:
 
     def apply_corrections(self, result: Any, verdict: Dict[str, Any]) -> Dict[str, Any]:
         """
-        Áp dụng correction lên result (in-place) nếu đủ điều kiện.
+        Áp dụng correction lên result (in-place) nếu đủ điều kiện:
+          - Nếu VLM xác nhận ảnh CHƯA NGẬP (has_flood=False, conf >= 0.60) → sửa ngay về 0 cm (NO_FLOOD).
+          - Nếu VLM bất đồng độ sâu (disagree, conf >= min_conf_to_fix) → hiệu chỉnh độ sâu hợp lý.
         Trả về verdict đã cập nhật applied_correction.
         """
         if verdict.get("verdict") != "disagree" or not self.auto_correct:
             return verdict
-        if verdict.get("confidence", 0.0) < self.min_conf_to_fix:
+
+        conf = float(verdict.get("confidence", 0.0) or 0.0)
+        has_flood_vlm = verdict.get("has_flood")
+        min_req = 0.60 if has_flood_vlm is False else self.min_conf_to_fix
+        if conf < min_req:
             return verdict
 
         changed = False
         new_w = verdict.get("corrected_water_cm")
+        if has_flood_vlm is False:
+            new_w = 0.0
+
         if new_w is not None:
-            old_w = _get(result, "water_height_cm")
-            try:
-                from utils.constants import classify_level
-                lvl, desc = classify_level(float(new_w))
-                _set(result, "water_height_cm", round(float(new_w), 1))
-                _set(result, "flood_level", lvl)
-                _set(result, "flood_level_desc", desc)
-                _set(result, "water_height_range",
-                     f"{max(0, int(new_w - 10))}-{int(new_w + 10)} cm")
-                log.info(
-                    f"  [VLMVerifier] Sửa mực nước {old_w}cm → {new_w}cm ({lvl})"
-                )
-                changed = True
-            except Exception as exc:
-                log.debug(f"  [VLMVerifier] classify_level fail: {exc}")
+            old_w = float(_get(result, "water_height_cm", 0.0) or 0.0)
+            new_w_f = float(new_w)
+            n_objs = len(_get(result, "detected_objects", []) or [])
+
+            if has_flood_vlm is False or new_w_f <= 1.0:
+                final_w = 0.0
+                lvl, desc, rng_str = "NO_FLOOD", "Không có lũ", "0 cm"
+            else:
+                # Nếu CV không có vật thể tham chiếu hoặc sai lệch quá lớn (>= 30cm), tin VLM nhiều hơn
+                if old_w <= 1.0 or n_objs == 0 or abs(new_w_f - old_w) >= 30.0:
+                    final_w = new_w_f if old_w <= 1.0 else round(0.80 * new_w_f + 0.20 * old_w, 1)
+                else:
+                    final_w = round(0.55 * new_w_f + 0.45 * old_w, 1)
+                from utils.constants import classify_level, level_range
+                lvl, desc = classify_level(final_w)
+                rng_str = level_range(lvl)
+
+            _set(result, "water_height_cm", round(final_w, 1))
+            _set(result, "flood_level", lvl)
+            _set(result, "flood_level_desc", desc)
+            _set(result, "water_height_range", rng_str)
+            verdict["corrected_water_cm"] = round(final_w, 1)
+            log.info(
+                f"  [VLMVerifier] Sửa mực nước {old_w:.1f}cm → {final_w:.1f}cm ({lvl}) "
+                f"[has_flood={has_flood_vlm}, conf={conf:.2f}]"
+            )
+            changed = True
 
         corrected_persons = verdict.get("corrected_persons") or []
         objects = _get(result, "detected_objects", []) or []

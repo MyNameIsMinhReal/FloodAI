@@ -160,7 +160,7 @@ auto_skip:
 skip_drive:      true    # Tắt upload Google Drive (không cần API key / token)
 skip_excel:      true    # Tắt xuất báo cáo Excel .xlsx (không cần openpyxl, chỉ dùng JSON/CSV)
 skip_raincoat:   true    # Tắt phát hiện áo mưa để tăng tốc độ và giảm tải RAM/VRAM
-skip_vlm_verify: true    # Tắt VLM verify tự động trong batch (VLM chỉ dùng khi chat)
+skip_vlm_verify: false   # Bật VLM verify (Qwen2.5-VL) để kiểm định chéo ảnh khô/độ sâu ngập
 skip_learning:   true    # Tắt auto-retraining trong quá trình đo thực địa
 skip_hard_mining: true   # Tắt ghi database hard examples
 use_dino:        false   # Tắt DINOv2 để tiết kiệm 350MB bộ nhớ
@@ -212,7 +212,7 @@ pipeline:
     analyze:     true    # Location / EXIF detection
     depth:       true    # Đo độ sâu ngập (YOLO + Pose + SegFormer + Depth Anything)
     raincoat:    false   # Tắt để tối ưu hiệu năng
-    vlm_verify:  false   # Tắt kiểm định VLM batch nặng nề
+    vlm_verify:  true    # Bật kiểm định chéo bằng Qwen2.5-VL sau bước đo độ sâu
     postprocess: true    # Tổng hợp kết quả & alert
     store:       true    # Lưu báo cáo JSON/CSV/HTML
     learn:       false   # Tắt trigger retrain nền
@@ -248,8 +248,8 @@ models:
   flood_resnet: ""
   flood_resnet_labels: ["dry", "flood", "heavy_flood"]
 
-  # VLM (Vision-Language Model) — chỉ dùng khi gọi trực tiếp qua Chat / UI
-  vlm: ""
+  # VLM (Vision-Language Model) — dùng cho cả VLMVerifyStage và Chat / UI
+  vlm: "Qwen/Qwen2.5-VL-3B-Instruct"
 
   # SAM2 Mask Segmentor — tắt để tránh ngốn 2GB VRAM không cần thiết
   use_sam: false
@@ -347,18 +347,16 @@ raincoat:
 # VD: pipeline đo người cao 1.7m nhưng dáng trong ảnh ~1.5m → flag MISMATCH,
 #     nếu auto_correct bật và đủ tự tin → tự sửa số rồi mới xuất báo cáo.
 vlm_verify:
-  enabled: false            # Tắt stage kiểm định batch (chỉ dùng VLM trực tiếp qua Chat / UI)
+  enabled: true             # Bật stage kiểm định chéo ảnh khô & độ sâu ngập bằng Qwen2.5-VL
   device: "auto"            # "auto" | "cuda" | "cpu"
   max_new_tokens: 512       # Số token VLM sinh tối đa mỗi ảnh
 
 # Ngưỡng mismatch: chênh lệch phải vượt CẢ % lẫn cm tuyệt đối mới bị flag
-  tolerance_pct: 30         # cho phép sai lệch tối đa 30% so với số đo
+  tolerance_pct: 25         # cho phép sai lệch tối đa 25% so với số đo
   min_abs_diff_cm: 12       # và chênh tuyệt đối tối thiểu 12cm
 
-  # VLM chỉ VERIFY + SUY LUẬN, KHÔNG được tự ý sửa số đo vật lý.
-  # Bật auto_correct CHỈ khi có calibration (calibration_data/*.json đã được
-  # đào tạo từ feedback thật). Mặc định: flag MISMATCH để con người review.
-  auto_correct: false            # [spec] không sửa số khi chưa có calibration
+  # Cho phép VLM tự động sửa khi phát hiện ảnh CHƯA NGẬP (dry) hoặc CV đo sai lệch lớn
+  auto_correct: true
   min_confidence_to_correct: 0.65   # Confidence tối thiểu để được sửa
 
   unload_after: true        # [A4000-16GB] Giải phóng VRAM ngay sau stage này

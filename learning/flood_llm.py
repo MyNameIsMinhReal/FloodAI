@@ -568,24 +568,21 @@ class LLMEnhancer:
                         return_tensors="pt",
                     ).to(infer_device)
 
+                    gen_kwargs = {
+                        "max_new_tokens": max_new_tokens,
+                        "do_sample": self.temperature > 0,
+                    }
+                    if self.temperature > 0:
+                        gen_kwargs["temperature"] = self.temperature
+
                     with torch.no_grad():
                         # Nếu model đang gắn LoRA adapter (vốn chỉ fine-tune trên text-only),
                         # tạm tắt adapter khi chạy qua nhánh Vision-Language để giữ nguyên khả năng nhìn ảnh của Qwen-VL gốc
                         if hasattr(self._model, "disable_adapter"):
                             with self._model.disable_adapter():
-                                output_ids = self._model.generate(
-                                    **inputs,
-                                    max_new_tokens=max_new_tokens,
-                                    temperature=self.temperature,
-                                    do_sample=self.temperature > 0,
-                                )
+                                output_ids = self._model.generate(**inputs, **gen_kwargs)
                         else:
-                            output_ids = self._model.generate(
-                                **inputs,
-                                max_new_tokens=max_new_tokens,
-                                temperature=self.temperature,
-                                do_sample=self.temperature > 0,
-                            )
+                            output_ids = self._model.generate(**inputs, **gen_kwargs)
                     new_tokens = output_ids[0][inputs["input_ids"].shape[1]:]
                     decoded_vl = self._processor.decode(new_tokens, skip_special_tokens=True)
                     if "ít nhất 2 ảnh" not in decoded_vl.lower() and "cần 2 ảnh" not in decoded_vl.lower():

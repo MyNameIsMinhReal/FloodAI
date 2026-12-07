@@ -650,6 +650,33 @@ def _analyze_image_with_meta(image_b64: str) -> tuple[str, dict]:
                 return f"{header}\nKhông trích xuất được kết quả từ ảnh.", meta
 
             r        = results[0]
+
+            # ── Bước xác minh chéo bằng Qwen2.5-VL đang nạp sẵn (chặn ảnh chưa ngập bị đo sai lên 90cm) ──
+            vlm_verdict = None
+            if _llm_ready and _llm is not None and getattr(_llm, "_is_vl", False):
+                try:
+                    from depth_analysis.vlm_verifier import VLMVerifier
+                    _chat_verifier = VLMVerifier({
+                        "vlm_verify": {
+                            "enabled": True,
+                            "auto_correct": True,
+                            "tolerance_pct": 25,
+                            "min_abs_diff_cm": 12,
+                            "min_confidence_to_correct": 0.65,
+                        }
+                    })
+                    vlm_verdict = _chat_verifier.verify_with_external_llm(
+                        _llm, Path(tmp_path), r, infer_lock=_infer_lock
+                    )
+                    log.info(
+                        f"[analyze_image][VLMVerify] verdict={vlm_verdict.get('verdict')} "
+                        f"has_flood={vlm_verdict.get('has_flood')} "
+                        f"applied={vlm_verdict.get('applied_correction')} "
+                        f"water={getattr(r, 'water_height_cm', None)}cm"
+                    )
+                except Exception as _vlm_exc:
+                    log.debug(f"[analyze_image][VLMVerify] skip: {_vlm_exc}")
+
             level    = str(getattr(r, "flood_level", "UNKNOWN") or "UNKNOWN").upper()
             level_vi = _CHAT_LEVEL_VI.get(level, level)
             depth    = round(float(getattr(r, "water_height_cm", 0) or 0), 1)
@@ -659,6 +686,10 @@ def _analyze_image_with_meta(image_b64: str) -> tuple[str, dict]:
             vehs     = getattr(r, "vehicles_detected", []) or []
             is_night = getattr(r, "is_night", None)
             advice   = _build_safety_advice_for_depth(depth, level)
+
+            # Nếu VLM xác nhận ảnh khô (0cm / NO_FLOOD), không hiển thị overlay ngập giả
+            if level == "NO_FLOOD" and depth <= 0.5:
+                r.overlay_path = ""
 
             # Chỉ cho phép đánh dấu vị trí lên bản đồ khi ngập QUÁ MẮT CÁ CHÂN (tức từ KNEE >= 40cm trở lên)
             can_pin_map = bool(level in ("KNEE", "WAIST", "CHEST", "SUBMERGED") and depth >= 40.0)

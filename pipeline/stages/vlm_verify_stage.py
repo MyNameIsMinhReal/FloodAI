@@ -105,7 +105,7 @@ class VLMVerifyStage(StageBase):
                 "index": i,
                 "filename": self._filename(result),
                 **{k: verdict.get(k) for k in (
-                    "verdict", "confidence", "water", "persons",
+                    "verdict", "has_flood", "confidence", "water", "persons",
                     "counts", "corrected_water_cm",
                     "applied_correction", "notes")},
             })
