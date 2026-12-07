@@ -326,7 +326,7 @@ class WaterSegmentor:
                 water_mask = (pred.cpu().numpy().astype(np.uint8)) * 255
 
             wet_mask = np.zeros((h, w), dtype=np.uint8)
-            confident_bg_mask = ((prob_full < 0.12).astype(np.uint8)) * 255
+            confident_bg_mask = ((prob_full < 0.18).astype(np.uint8)) * 255
             seg_map = (water_mask > 0).astype(np.uint8)
 
             k = np.ones((7, 7), np.uint8)
@@ -604,20 +604,14 @@ def fuse_water_masks(
         dry_road = dry_road_mask > 0
         color_valid = color_valid & ~dry_road
 
-    # Nếu SegFormer fine-tuned tự tin cao (>88%) một vùng là background (không ngập):
-    # - Khi SegFormer đã phát hiện có nước trong ảnh (seg.mean() >= 0.02): loại bỏ toàn bộ
-    #   color false positive ở vùng confident_bg_mask.
-    # - Khi SegFormer chưa bắt được nước (ảnh tối/ngoài tập train): chỉ chặn color false positive
-    #   ở 45% nửa trên ảnh, giữ nửa dưới cho multi-space color + depth plane.
+    # Nếu SegFormer fine-tuned tự tin cao (>82%) một vùng là background (không ngập):
+    # Luôn loại bỏ color false positive ở toàn bộ khung hình (tránh nhận nhầm đường nhựa khô
+    # ở 55% nửa dưới thành nước ngập khi ảnh thực tế không ngập).
+    # Lưu ý: các pixel ảnh tối/khó mà SegFormer không chắc chắn (0.18 <= prob < 0.50)
+    # không nằm trong confident_bg_mask nên vẫn được multi-space color hỗ trợ bình thường.
     if confident_bg_mask is not None and confident_bg_mask.shape == seg.shape:
         conf_bg = confident_bg_mask > 0
-        if float(seg.mean()) >= 0.02:
-            color_valid = color_valid & ~conf_bg
-        else:
-            h_img = seg.shape[0]
-            upper_bg = np.zeros_like(conf_bg)
-            upper_bg[:int(h_img * 0.45), :] = conf_bg[:int(h_img * 0.45), :]
-            color_valid = color_valid & ~upper_bg
+        color_valid = color_valid & ~conf_bg
 
     water = seg | color_valid
 

@@ -146,19 +146,18 @@ class PoseAnalyzer:
                 bbox_h = max(y2 - y1, 1)
                 bbox_w = max(x2 - x1, 1)
 
-                # ── Filter 1: Aspect ratio ──────────────────────────────
+                # ── Filter 1: Aspect ratio (cho phép người lội nước sâu chỉ lộ thân trên) ──
                 ar = bbox_h / bbox_w
-                if ar < 1.2 or ar > 5.0:
-                    log.debug(f"  Pose: reject bbox ar={ar:.2f} (out of [1.2, 5.0])")
+                if ar < 0.45 or ar > 5.5:
+                    log.debug(f"  Pose: reject bbox ar={ar:.2f} (out of [0.45, 5.5])")
                     continue
 
-                # ── Filter 2: Reject pose lỗi ──────────────────────────
-                missing = sum(
-                    1 for idx in self.ESSENTIAL_KP
-                    if kpts[idx, 2] <= 0.3
-                )
-                if missing > self.max_missing:
-                    log.debug(f"  Pose: reject — missing {missing} essential kpts")
+                # ── Filter 2: Kiểm tra keypoints thân trên (không loại người bị nước che chân!) ──
+                upper_kps = [0, 1, 2, 3, 4, 5, 6, 11, 12]
+                valid_upper = sum(1 for idx in upper_kps if kpts[idx, 2] > 0.25)
+                has_shoulder = (kpts[5, 2] > 0.25) or (kpts[6, 2] > 0.25)
+                if valid_upper < 2 or not has_shoulder:
+                    log.debug(f"  Pose: reject — insufficient upper-body kpts ({valid_upper})")
                     continue
 
                 # ── Smooth keypoints theo track_id ─────────────────────
@@ -359,14 +358,29 @@ class PoseAnalyzer:
                 return float(kpts[idx, 0]), float(kpts[idx, 1])
             return None
 
-        # Dem so keypoints hop le — chỉ đếm ESSENTIAL_KP
+        # Dem so keypoints hop le — tách riêng thân trên và chân để hỗ trợ người lội nước sâu
+        has_lower_legs = any(kp(i) is not None for i in (13, 14, 15, 16))
+        has_shoulders  = any(kp(i) is not None for i in (5, 6))
+
+        if not has_lower_legs and has_shoulders:
+            # Người bị nước ngập sâu che khuất đầu gối & mắt cá chân → coi là WADING đứng thẳng
+            # (height_factor=1.0) để bước tái tạo nhân trắc học thân trên khôi phục chân dưới nước
+            features = self._compute_pose_features(kpts, bbox, img_shape)
+            if features['torso_angle'] <= 35.0:
+                return PersonPose(
+                    bbox=bbox, pose_type=PoseType.WADING,
+                    height_factor=1.00, confidence=0.80,
+                    keypoints=kpts,
+                    notes=f"Wading (occluded legs) {', '.join(features['notes_parts'])}",
+                )
+
         valid_keypoints = [kp(i) for i in self.ESSENTIAL_KP]
         valid_kpts = sum(1 for k in valid_keypoints if k is not None)
 
         if valid_kpts < 3:
             return PersonPose(bbox=bbox, pose_type=PoseType.UNKNOWN,
-                              height_factor=0.85, confidence=0.3,
-                              keypoints=kpts, notes="Too few keypoints")
+                              height_factor=0.90, confidence=0.45,
+                              keypoints=kpts, notes="Upper-body keypoints only")
 
         features = self._compute_pose_features(kpts, bbox, img_shape)
 

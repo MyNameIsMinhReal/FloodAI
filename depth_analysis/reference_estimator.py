@@ -104,12 +104,12 @@ OBJ_CONFIDENCE_WEIGHT: Dict[str, float] = {
 }
 
 VEHICLE_WATER_BIAS: Dict[str, float] = {
-    "motorcycle": 0.75,   # reduce 25% — hay bi overestimate
-    "bicycle":    0.80,
-    "car":        0.90,
-    "truck":      0.85,
-    "bus":        0.85,
-    OBJ_DOOR:     1.00,   # khong bias — cua nha khong bi chim / nghieng
+    "motorcycle": 0.90,   # đã lọc rider + dùng inner mask → giảm bias thừa
+    "bicycle":    0.90,
+    "car":        0.95,
+    "truck":      0.92,
+    "bus":        0.92,
+    OBJ_DOOR:     1.00,
 }
 
 OBJ_COLORS_BGR: Dict[str, tuple] = {
@@ -444,13 +444,14 @@ class ReferenceEstimator:
         except Exception as _wde:
             log.debug(f"  WaterDetector skip: {_wde}")
 
-        # Ket hop HSV mask truyen thong va WaterDetector mask (loai ao mua 55% tren)
+        # Ket hop WaterDetector (da vote da khong gian mau) thay vi OR tho voi dai mau xam duong nhua
         hsv_img = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2HSV)
-        wmask = np.zeros((h, w), dtype=np.uint8)
-        for lo, hi in _WATER_HSV:
-            wmask = cv2.bitwise_or(wmask, cv2.inRange(hsv_img, lo, hi))
         if wdr is not None and wdr.water_mask is not None and wdr.water_mask.shape == (h, w):
-            wmask = cv2.bitwise_or(wmask, wdr.water_mask)
+            wmask = wdr.water_mask.copy()
+        else:
+            wmask = np.zeros((h, w), dtype=np.uint8)
+            for lo, hi in _WATER_HSV:
+                wmask = cv2.bitwise_or(wmask, cv2.inRange(hsv_img, lo, hi))
         raincoat_upper = _compute_raincoat_upper_mask(img_rgb, hsv=hsv_img)
         wmask = cv2.bitwise_and(wmask, cv2.bitwise_not(raincoat_upper))
         k_morph = np.ones((9, 9), np.uint8)
@@ -607,7 +608,7 @@ class ReferenceEstimator:
                     / max(wmask[int(h * 0.4):].size, 1) * 100
                 )
                 if not has_flood and (
-                    (is_ft and seg_water_pct >= 4.0)
+                    (is_ft and seg_water_pct >= 3.5)
                     or (seg_water_pct >= 6.0 and lower_pct >= 5.0)
                 ):
                     has_flood = True
@@ -615,30 +616,41 @@ class ReferenceEstimator:
                         f"  SegFormer ({seg_res.model_used}) detected flood: "
                         f"seg_water={seg_water_pct:.1f}% lower={lower_pct:.1f}%"
                     )
+                elif has_flood and is_ft and (
+                    (seg_water_pct < 1.2 and lower_pct < 4.5)
+                    or (seg_water_pct < 0.6 and seg_res.confidence >= 0.80)
+                ):
+                    # SegFormer fine-tuned xac nhan khong co nuoc lu -> chan bao gia tren duong kho
+                    has_flood = False
+                    log.info(
+                        f"  SegFormer ({seg_res.model_used}) confirmed DRY: "
+                        f"seg_water={seg_water_pct:.1f}% lower={lower_pct:.1f}% conf={seg_res.confidence:.2f}"
+                    )
             except Exception as _fe:
                 log.debug(f"  SegFormer mask fuse skip: {_fe}")
 
-        # 8b. Phat hien cua nha (reference uu tien cao nhat) — khong can YOLO
-        try:
-            from depth_analysis.infrastructure_detector import InfrastructureDetector
-            door_dets = InfrastructureDetector(conf_thresh=self.conf_thresh).detect_doors(
-                img_rgb, h, w
-            )
-            for dd in door_dets:
-                valid_dets.insert(0, {   # chen vao dau — xu ly truoc
-                    "class_name":    OBJ_DOOR,
-                    "bbox":          dd.bbox,
-                    "confidence":    dd.confidence * OBJ_CONFIDENCE_WEIGHT[OBJ_DOOR],
-                    "ref_height_cm": REF_HEIGHTS[OBJ_DOOR],
-                    "pose_factor":   1.0,   # cua khong co tu the
-                    "color_bgr":     OBJ_COLORS_BGR[OBJ_DOOR],
-                    "is_high_mount": False,
-                    "skip_measure":  False,
-                })
-            if door_dets:
-                log.info(f"  Door reference: {len(door_dets)} cua nha detected")
-        except Exception as _de:
-            log.debug(f"  Door detect skip: {_de}")
+        # 8b. Phat hien cua nha bang Canny (chi bat khi config cho phep — mac dinh tat vi de sinh moc 200cm gia)
+        if getattr(self, "_cfg", {}).get("use_canny_door_detector", False):
+            try:
+                from depth_analysis.infrastructure_detector import InfrastructureDetector
+                door_dets = InfrastructureDetector(conf_thresh=self.conf_thresh).detect_doors(
+                    img_rgb, h, w
+                )
+                for dd in door_dets:
+                    valid_dets.insert(0, {
+                        "class_name":    OBJ_DOOR,
+                        "bbox":          dd.bbox,
+                        "confidence":    dd.confidence * OBJ_CONFIDENCE_WEIGHT[OBJ_DOOR],
+                        "ref_height_cm": REF_HEIGHTS[OBJ_DOOR],
+                        "pose_factor":   1.0,
+                        "color_bgr":     OBJ_COLORS_BGR[OBJ_DOOR],
+                        "is_high_mount": False,
+                        "skip_measure":  False,
+                    })
+                if door_dets:
+                    log.info(f"  Door reference: {len(door_dets)} cua nha detected")
+            except Exception as _de:
+                log.debug(f"  Door detect skip: {_de}")
 
         # 9. Global water line (dung lam fallback)
         wl_y, wl_conf = self._find_water_line(
@@ -987,53 +999,38 @@ class ReferenceEstimator:
                 return y2, 0.05
             foot_density = max(foot_density, wider_density)
 
-        # ── Buoc 2: Tim ranh gioi nuoc - kho tu duoi len ─────────────
-        search_top = max(0, y1 + int(bh * 0.35))
+        # ── Buoc 2: Tim ranh gioi nuoc - kho tu duoi len ben trong chieu ngang vat the ──
+        # Ha search_top xuong 0.15 de cho phep do ca nguoi/xe ngap sau 70-85% (ngang nguc/noc xe)
+        search_top = max(0, y1 + int(bh * 0.15))
         search_bot = min(h, y2 + 12)
         search_mask = active_mask[search_top:search_bot, cx1:cx2]
         if search_mask.size == 0:
             return y2, 0.0
 
         row_fracs = (search_mask > 0).mean(axis=1)
-        # Doi voi person: quan ao o giua bbox khong phai la nuoc, nen kiem tra ca 2 ben suon (flanks)
-        if det.get("class_name") == "person":
-            flank_l = active_mask[search_top:search_bot, max(0, x1 - margin):max(x1 + 4, cx1 + 4)]
-            flank_r = active_mask[search_top:search_bot, min(w - 4, x2 - 4):min(w, x2 + margin)]
-            # Quet tu duoi day bbox (y2) di len tren: tim hang ma mat do nuoc tren than nguoi giam xuong
-            inner_mask = active_mask[search_top:search_bot, x1:x2]
-            inner_fracs = (inner_mask > 0).mean(axis=1) if inner_mask.size > 0 else row_fracs
-            y2_rel = min(len(inner_fracs) - 1, max(0, y2 - search_top))
-            local_wl_rel = y2_rel
-            for r_idx in range(y2_rel, -1, -1):
-                if inner_fracs[r_idx] >= 0.32:
-                    local_wl_rel = r_idx
-                else:
-                    # Cho phep nhay qua nhieu nho <= 3px
-                    if r_idx >= 3 and inner_fracs[max(0, r_idx - 3):r_idx].mean() >= 0.35:
-                        continue
-                    break
-            local_wl_y = search_top + local_wl_rel
-            # Neu chan nguoi dang dung trong vung nuoc (foot_density >= 0.20) ma local_wl_y == y2,
-            # dat local_wl_y sat mep nuoc tai co chan/bap chan hien huu
-            if local_wl_y >= y2 - 2 and foot_density >= 0.20:
-                local_wl_y = max(y1 + int(bh * 0.50), y2 - max(4, int(bh * 0.04)))
-        else:
-            # Doi voi xe co / cua nha: lay hang co mat do nuoc >= 0.25 tu duoi len
-            wet_rows = np.where(row_fracs >= 0.22)[0]
-            if len(wet_rows) == 0:
-                wet_rows = np.where(row_fracs >= 0.10)[0]
-            if len(wet_rows) == 0:
-                return y2, 0.10
-            water_top_rel = int(np.percentile(wet_rows, 25))
-            local_wl_y = search_top + water_top_rel
+        # Quet tu duoi day bbox (y2) di len ben trong dung be ngang vat the [x1, x2]
+        # de tranh nuoc lu o nen phia sau (2 ben suon) keo cao local_wl_y gia tao
+        inner_mask = active_mask[search_top:search_bot, x1:x2]
+        inner_fracs = (inner_mask > 0).mean(axis=1) if inner_mask.size > 0 else row_fracs
+        y2_rel = min(len(inner_fracs) - 1, max(0, y2 - search_top))
+        local_wl_rel = y2_rel
+        inner_thresh = 0.30 if det.get("class_name") == "person" else 0.25
+        for r_idx in range(y2_rel, -1, -1):
+            if inner_fracs[r_idx] >= inner_thresh:
+                local_wl_rel = r_idx
+            else:
+                if r_idx >= 3 and inner_fracs[max(0, r_idx - 3):r_idx].mean() >= inner_thresh + 0.05:
+                    continue
+                break
+        local_wl_y = search_top + local_wl_rel
+
+        if local_wl_y >= y2 - 2 and foot_density >= 0.20:
+            local_wl_y = max(y1 + int(bh * 0.20), y2 - max(4, int(bh * 0.04)))
 
         local_conf = min(0.90, foot_density * 1.2 + 0.35)
         wl_relative = (local_wl_y - y1) / bh
-        if wl_relative < 0.40:
-            local_conf *= 0.55
-            local_wl_y = y1 + int(bh * 0.55)
-
-        local_wl_y = max(y1 + int(bh * 0.20), min(y2, local_wl_y))
+        # KHONG ep local_wl_y xuong 0.55 nua de khong cat tran cac ca ngap sau (70-140cm)
+        local_wl_y = max(y1 + int(bh * 0.15), min(y2, local_wl_y))
         log.debug(f"  LocalWL [{det['class_name']}]: y={local_wl_y} "
                   f"rel={wl_relative:.0%} foot_dens={foot_density:.2f} conf={local_conf:.2f}")
         return local_wl_y, round(local_conf, 2)
@@ -1822,57 +1819,80 @@ class ReferenceEstimator:
                 effective_conf = 0.1
                 wl_source = "none"
 
-            # ── Khoi phuc phan chan nguoi chim duoi mat nuoc duc (Anthropometric Reconstruction) ──
-            # Khi nguoi dung trong nuoc lu duc (mau nau/xam), YOLO chi bat duoc phan co the
-            # NHO LEN TREN MAT NUOC (y1 -> y2), tuc y2 chinh la mat nuoc chu khong phai ban chan!
-            # Su dung ty le giai phau phan than tren (dau->hong = 47% chieu cao, vai->hong = 30%,
-            # dau->vai = 18%) de khoi phuc vi tri ban chan thuc (true_foot_y) ben duoi mat nuoc.
+            # ── Khoi phuc phan chan/gam chim duoi mat nuoc duc (Anthropometric & Aspect Reconstruction) ──
+            # Khi nguoi hoac xe ngap trong nuoc lu duc, YOLO chi bat phan NHO LEN TREN MAT NUOC (y1 -> y2).
+            # Khong clamp true_foot_y vao h-2 truoc khi tinh toan (chi clamp khi ve overlay) de tranh
+            # cat cut chieu dai chan doi voi vat the dung o nua duoi anh.
             true_foot_y = effective_y2
-            if obj_class == "person" and pose_factor >= 0.75:
-                seg_res = getattr(self, "_last_seg_result", None)
-                check_mask = (
-                    seg_res.water_mask
-                    if (seg_res is not None and getattr(seg_res, "water_mask", None) is not None and getattr(seg_res, "water_pct", 0.0) >= 2.0)
-                    else wmask
-                )
-                bw_p = max(x2 - x1, 1)
-                below_zone = check_mask[
-                    max(0, y2 - int(bh * 0.12)):min(h, y2 + max(25, int(bh * 0.25))),
-                    max(0, x1 - bw_p // 4):min(w, x2 + bw_p // 4)
-                ]
-                water_below_dens = float((below_zone > 0).mean()) if below_zone.size > 0 else 0.0
+            seg_res = getattr(self, "_last_seg_result", None)
+            check_mask = (
+                seg_res.water_mask
+                if (seg_res is not None and getattr(seg_res, "water_mask", None) is not None and getattr(seg_res, "water_pct", 0.0) >= 2.0)
+                else wmask
+            )
+            bw_p = max(x2 - x1, 1)
+            below_zone = check_mask[
+                max(0, y2 - int(bh * 0.12)):min(h, y2 + max(25, int(bh * 0.25))),
+                max(0, x1 - bw_p // 4):min(w, x2 + bw_p // 4)
+            ]
+            water_below_dens = float((below_zone > 0).mean()) if below_zone.size > 0 else 0.0
 
-                if water_below_dens >= 0.22:
-                    expected_full_bh = float(bh)
-                    kpts = det.get("keypoints")
-                    if isinstance(kpts, np.ndarray) and kpts.shape[0] >= 17:
-                        sh_ys  = [float(kpts[i][1]) for i in (5, 6)   if float(kpts[i][2]) >= 0.40 and y1 < float(kpts[i][1]) < y2]
-                        hip_ys = [float(kpts[i][1]) for i in (11, 12) if float(kpts[i][2]) >= 0.40 and y1 < float(kpts[i][1]) < y2]
-                        y_sh  = float(np.mean(sh_ys))  if sh_ys  else None
-                        y_hip = float(np.mean(hip_ys)) if hip_ys else None
+            if obj_class == "person" and pose_factor >= 0.70 and water_below_dens >= 0.20:
+                expected_full_bh = float(bh)
+                kpts = det.get("keypoints")
+                if isinstance(kpts, np.ndarray) and kpts.shape[0] >= 17:
+                    sh_pts  = [(float(kpts[i][0]), float(kpts[i][1])) for i in (5, 6)   if float(kpts[i][2]) >= 0.30 and y1 <= float(kpts[i][1]) < y2]
+                    hip_pts = [(float(kpts[i][0]), float(kpts[i][1])) for i in (11, 12) if float(kpts[i][2]) >= 0.30 and y1 < float(kpts[i][1]) <= y2]
+                    y_sh  = float(np.mean([p[1] for p in sh_pts]))  if sh_pts  else None
+                    y_hip = float(np.mean([p[1] for p in hip_pts])) if hip_pts else None
 
-                        if y_hip is not None and y_hip < y2 - 12:
-                            h_head_hip = (y_hip - y1) / 0.47
-                            if y_sh is not None and y_hip - y_sh > 12:
-                                h_torso = (y_hip - y_sh) / 0.30
-                                expected_full_bh = 0.65 * h_head_hip + 0.35 * h_torso
-                            else:
-                                expected_full_bh = h_head_hip
-                        elif y_sh is not None and y_sh < y2 - 12:
-                            expected_full_bh = (y_sh - y1) / 0.18
+                    # 1) Hong con tren mat nuoc (ngap mat ca / dau goi / dui: 15-80cm)
+                    if y_hip is not None and y_hip < y2 - max(8, int(bh * 0.08)):
+                        h_head_hip = (y_hip - y1) / 0.47
+                        if y_sh is not None and y_hip - y_sh > 10:
+                            h_torso = (y_hip - y_sh) / 0.30
+                            expected_full_bh = 0.60 * h_head_hip + 0.40 * h_torso
+                        else:
+                            expected_full_bh = h_head_hip
+                    # 2) Hong da chim duoi nuoc (ngap ngang bung / ngang nguc / co: 75-145cm)
+                    elif y_sh is not None and (y_sh - y1) >= 6:
+                        h_head_sh = (y_sh - y1) / 0.185
+                        if len(sh_pts) == 2:
+                            sh_w = abs(sh_pts[0][0] - sh_pts[1][0])
+                            h_sh_w = sh_w / 0.235 if sh_w >= 8 else h_head_sh
+                            expected_full_bh = 0.60 * h_head_sh + 0.40 * min(h_sh_w, h_head_sh * 1.35)
+                        else:
+                            expected_full_bh = h_head_sh
+                elif (bh / bw_p) < 1.35 and water_below_dens >= 0.35:
+                    # Fallback nhan trac hoc theo ty le khung khi nguoi o xa bi mat keypoint pose
+                    expected_full_bh = bw_p * 2.15
 
-                    if expected_full_bh > bh * 1.03:
-                        expected_full_bh = min(expected_full_bh, bh * 2.4)
-                        true_foot_y = min(h - 2, int(round(y1 + expected_full_bh)))
-                        # Khi chan nguoi bi cat boi mat nuoc, mat nuoc nam ngay sat y2 (hoac local_wl_y)
-                        water_surface_y = min(effective_wl, y2 - max(3, int(bh * 0.03)))
-                        effective_wl = water_surface_y
-                        effective_conf = max(effective_conf, min(0.88, water_below_dens + 0.25))
-                        wl_source = "local_occluded"
-                        log.debug(
-                            f"  Person submerged-leg reconstruction: y2={y2} -> true_foot_y={true_foot_y} "
-                            f"(bh {bh}->{true_foot_y - y1}, wl={effective_wl}, water_below={water_below_dens:.2f})"
-                        )
+                if expected_full_bh > bh * 1.03:
+                    # Cho phep tai tao len toi 4.2x chieu cao phan lo (ho tro ngap den nguc/co ~130-145cm)
+                    expected_full_bh = min(expected_full_bh, bh * 4.2)
+                    true_foot_y = int(round(y1 + expected_full_bh))
+                    water_surface_y = min(effective_wl, y2 - max(3, int(bh * 0.03)))
+                    effective_wl = water_surface_y
+                    effective_conf = max(effective_conf, min(0.88, water_below_dens + 0.25))
+                    wl_source = "local_occluded"
+                    log.debug(
+                        f"  Person submerged-leg reconstruction: y2={y2} -> true_foot_y={true_foot_y} "
+                        f"(bh {bh}->{true_foot_y - y1}, wl={effective_wl}, water_below={water_below_dens:.2f})"
+                    )
+            elif obj_class in ("car", "motorcycle", "bicycle") and water_below_dens >= 0.42:
+                # Khi o to / xe may chim sau trong nuoc duc (chi con noc xe / ghi dong lo len):
+                # ty le cao/rong (bh/bw) bi det xuong bat thuong -> khoi phuc chieu cao thuc tu chieu rong
+                ar_v = bh / bw_p
+                expected_v_bh = float(bh)
+                if obj_class == "car" and ar_v < 0.46 and (y2 - effective_wl) / bh < 0.20:
+                    expected_v_bh = min(bw_p * 0.60, bh * 2.6)
+                elif obj_class in ("motorcycle", "bicycle") and ar_v < 0.68 and (y2 - effective_wl) / bh < 0.20:
+                    expected_v_bh = min(bw_p * 0.90, bh * 2.4)
+                if expected_v_bh > bh * 1.08:
+                    true_foot_y = int(round(y1 + expected_v_bh))
+                    effective_wl = min(effective_wl, y2 - max(3, int(bh * 0.03)))
+                    effective_conf = max(effective_conf, min(0.82, water_below_dens + 0.20))
+                    wl_source = "local_occluded"
 
             full_bh = max(bh, true_foot_y - y1)
 
@@ -1921,9 +1941,9 @@ class ReferenceEstimator:
             # Camera gan mat nuoc → car/vehicle bi cat phan duoi khong phai do ngap
             # Vehicles bi anh huong nhieu hon nguoi (nguoi thuong đúng cao hon)
             if is_low_angle and obj_class in ("car", "truck", "bus", "motorcycle", "bicycle"):
-                # Giam water_cm cho vehicle trong low-angle shot
-                water_cm *= 0.50
-                conf     *= 0.60
+                # Giam nhe water_cm cho vehicle trong low-angle shot (tranh cat doi sai so am)
+                water_cm *= 0.85
+                conf     *= 0.80
                 log.debug(f"  LowAngle vehicle reduce [{obj_class}]: {water_cm:.0f}cm")
 
             # ── Sanity checks ─────────────────────────────────────────
@@ -2077,8 +2097,8 @@ class ReferenceEstimator:
           - Anh tu tren cao: visibility cao khong co nghia la khong ngap
           - Cap water_cm theo angle_factor
         """
-        # Khong co lu
-        if not has_flood and water_pct < 4.0:
+        # Khong co lu -> tra 0 cm ngay lap tuc (tranh anh duong kho bi day sang Tier 2 do ra 40-85cm)
+        if not has_flood:
             return 0.0, 0.85, "NO_FLOOD", "Không có lũ"
 
         # ── Nguon 1: Measured objects ────────────────────────────────
@@ -2245,10 +2265,9 @@ class ReferenceEstimator:
         #     FOV=35 (tele)  → max=110cm (sau hon)
         water_ratio = max(0.0, (img_h - wl_y) / img_h)  # 0..1
 
-        # FOV-adjusted max depth
-        fov_factor = np.clip(1.3 - (fov_deg - 35.0) / 100.0, 0.5, 1.5)
-        # FOV=35 → 1.30, FOV=65 → 1.0, FOV=100 → 0.65
-        wl_max = 80.0 * fov_factor  # adjusted cap
+        # FOV-adjusted max depth (nang tran tu 80cm len 120cm de khong cat cut cac ca lu sau khong co nguoi/xe)
+        fov_factor = np.clip(1.3 - (fov_deg - 35.0) / 100.0, 0.6, 1.4)
+        wl_max = 120.0 * fov_factor
 
         # S-curve: 0.5*(1 - cos(pi*x)) — compressed ở 2 đầu (an toan hon)
         wl_cm = wl_max * 0.5 * (1.0 - np.cos(np.pi * water_ratio))

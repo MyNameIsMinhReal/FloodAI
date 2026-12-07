@@ -226,7 +226,9 @@ class WaterDetector:
         scales = {}
         k_dilate = np.ones((15, 15), np.uint8)
         k_erode  = np.ones((9, 9),  np.uint8)
-        base_voted = (vote_map >= 2).astype(np.uint8) * 255
+        # Ngưỡng >= 3 votes (vì hsv_mask/ndwi_mask được tính x2 nên yêu cầu ít nhất
+        # 2 nguồn độc lập xác nhận, tránh 1 kênh xám HSV đơn lẻ biến mặt đường khô thành nước)
+        base_voted = (vote_map >= 3).astype(np.uint8) * 255
         scales[1.0] = base_voted                                      # scale goc
         scales[0.5] = cv2.erode(base_voted, k_erode, iterations=1)    # scale nho (loai noise)
         scales[1.5] = cv2.dilate(base_voted, k_dilate, iterations=1)  # scale lon (noi vung)
